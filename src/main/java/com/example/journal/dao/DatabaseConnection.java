@@ -56,12 +56,26 @@ public class DatabaseConnection {
                         FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
                     );
                     """;
+            
+            String createAttendanceMarksTable = """
+                    CREATE TABLE IF NOT EXISTS attendance_marks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        student_id INTEGER NOT NULL,
+                        card_id TEXT NOT NULL,
+                        lab_work_id INTEGER,
+                        present INTEGER NOT NULL DEFAULT 1,
+                        marked_at TEXT NOT NULL,
+                        FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE,
+                        FOREIGN KEY (lab_work_id) REFERENCES lab_works(id) ON DELETE SET NULL
+                    );
+                    """;
 
             try (Connection connection = openRawConnection();
                  Statement statement = connection.createStatement()) {
                 statement.execute("PRAGMA foreign_keys = ON;");
                 statement.execute(createStudentsTable);
                 statement.execute(createLabWorksTable);
+                statement.execute(createAttendanceMarksTable);
                 schemaInitialized = true;
             }
         }
