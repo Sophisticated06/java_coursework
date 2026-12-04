@@ -1,5 +1,6 @@
 package com.example.journal.api;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -16,9 +17,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import com.example.journal.dao.DatabaseConnection;
 import com.example.journal.dao.LabWorkDao;
@@ -45,8 +49,9 @@ public class ApiServer implements AutoCloseable {
 
     private record StudentRow(long id, String name, String card) {}
     private record SessionRow(long id, String date, String type, String title, String mode) {}
-    private record WorkRow(long id, String type, int num, String title, String mode, String file, String sessionDate) {}
-    private record StatWorkRow(long id, String type, String mode) {}
+    private record WorkRow(long id, String type, int num, String title, String mode, boolean enableGrades, String file, String fileData, String sessionDate) {}
+    private record StatWorkRow(long id, String type, String mode, boolean enableGrades) {}
+    private record StudentStatItem(long id, String name, int labsDone, int labsTotal, int pracsDone, int pracsTotal, double attPct, double avgGrade) {}
 
     private final HttpServer server;
     private final AttendanceService attendanceService;
@@ -233,12 +238,26 @@ public class ApiServer implements AutoCloseable {
                 String type = str(body, "workType", "LAB");
                 int num = (int) num(body, "workNumber", 1L);
                 String title = str(body, "title", "Работа");
+                if (title.isBlank()) title = "Работа";
                 String date = str(body, "sessionDate", today());
                 String mode = nullableStr(body, "checkMode");
                 if (mode == null) mode = bool(body, "splitTheoryPractice", true) ? "BOTH" : "THEORY_ONLY";
-                long id = journalService.createAssignment(gid, type, num, title, mode, nullableStr(body, "attachmentName"), nullableStr(body, "attachmentBase64"));
-                try { exec(c, "UPDATE assignments SET session_date = ? WHERE id = ?", date, id); } catch (SQLException ignored) {}
-                json(ex, 201, "{\"id\":" + id + ",\"sessionDate\":\"" + esc(date) + "\",\"checkMode\":\"" + esc(mode) + "\"}");
+                boolean enableGrades = bool(body, "enableGrades", false);
+                String attachmentName = nullableStr(body, "attachmentName");
+                String attachmentBase64 = nullableStr(body, "attachmentBase64");
+
+                long id;
+                try {
+                    id = journalService.createAssignment(gid, type, num, title, mode, attachmentName, attachmentBase64);
+                } catch (Exception exCreate) {
+                    id = insertAssignmentFallback(c, gid, type, num, title, mode, attachmentName, attachmentBase64);
+                }
+                try { exec(c, "UPDATE assignments SET session_date = ?, enable_grades = ?, attachment_name = COALESCE(attachment_name, ?), attachment_base64 = COALESCE(attachment_base64, ?) WHERE id = ?",
+                        date, enableGrades ? 1 : 0, attachmentName, attachmentBase64, id); }
+                catch (SQLException ignored) {
+                    try { exec(c, "UPDATE assignments SET session_date = ? WHERE id = ?", date, id); } catch (SQLException ignored2) {}
+                }
+                json(ex, 201, "{\"id\":" + id + ",\"sessionDate\":\"" + esc(date) + "\",\"checkMode\":\"" + esc(mode) + "\",\"enableGrades\":" + enableGrades + "}");
             } else if ((matcher = P_BOARD.matcher(path)).matches() && "GET".equalsIgnoreCase(m)) {
                 json(ex, 200, boardJson(c, Long.parseLong(matcher.group(1))));
             } else if ((matcher = P_ST_STATS.matcher(path)).matches() && "GET".equalsIgnoreCase(m)) {
@@ -247,13 +266,41 @@ public class ApiServer implements AutoCloseable {
                 json(ex, 200, groupStatsJson(c, Long.parseLong(matcher.group(1))));
             } else if ((matcher = P_EXPORT.matcher(path)).matches() && "GET".equalsIgnoreCase(m)) {
                 long gid = Long.parseLong(matcher.group(1));
-                byte[] bytes = groupCsv(c, gid).getBytes(StandardCharsets.UTF_8);
-                ex.getResponseHeaders().set("Content-Type", "text/csv; charset=UTF-8");
-                ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"group_" + gid + ".csv\"");
-                ex.sendResponseHeaders(200, bytes.length);
-                try (OutputStream os = ex.getResponseBody()) { os.write(bytes); }
+                String format = matcher.group(2).toLowerCase(Locale.ROOT);
+                if ("xlsx".equals(format)) {
+                    byte[] bytes = groupXlsx(c, gid);
+                    ex.getResponseHeaders().set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+                    ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"group_" + gid + "_stats.xlsx\"");
+                    ex.sendResponseHeaders(200, bytes.length);
+                    try (OutputStream os = ex.getResponseBody()) { os.write(bytes); }
+                } else {
+                    byte[] bytes = groupCsv(c, gid).getBytes(StandardCharsets.UTF_8);
+                    ex.getResponseHeaders().set("Content-Type", "text/csv; charset=UTF-8");
+                    ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"group_" + gid + "_stats.csv\"");
+                    ex.sendResponseHeaders(200, bytes.length);
+                    try (OutputStream os = ex.getResponseBody()) { os.write(bytes); }
+                }
             } else json(ex, 404, "{\"error\":\"Not found\"}");
         } catch (SQLException e) { json(ex, 500, errJson(e)); }
+    }
+
+    private long insertAssignmentFallback(Connection c, long gid, String type, int num, String title,
+                                          String mode, String attachmentName, String attachmentBase64) throws SQLException {
+        boolean hasSplit = hasCol(c, "assignments", "split_theory_practice");
+        boolean hasCheck = hasCol(c, "assignments", "check_mode");
+        boolean hasAttName = hasCol(c, "assignments", "attachment_name");
+        boolean hasAttData = hasCol(c, "assignments", "attachment_base64");
+
+        List<String> cols = new ArrayList<>(List.of("group_id", "work_type", "work_number", "title"));
+        List<Object> vals = new ArrayList<>(List.of(gid, type, num, title));
+        if (hasSplit) { cols.add("split_theory_practice"); vals.add("BOTH".equals(mode) ? 1 : 0); }
+        if (hasCheck) { cols.add("check_mode"); vals.add(mode); }
+        if (hasAttName) { cols.add("attachment_name"); vals.add(attachmentName); }
+        if (hasAttData) { cols.add("attachment_base64"); vals.add(attachmentBase64); }
+
+        String placeholders = String.join(", ", cols.stream().map(x -> "?").toList());
+        String sql = "INSERT INTO assignments (" + String.join(", ", cols) + ") VALUES (" + placeholders + ")";
+        return insertId(c, sql, vals.toArray());
     }
 
     private void handleSession(HttpExchange ex) throws IOException {
@@ -280,29 +327,40 @@ public class ApiServer implements AutoCloseable {
             if (sid <= 0) { json(ex, 400, "{\"error\":\"Некорректный ID студента\"}"); return; }
             boolean t = bool(body, "theoryPassed", false), p = bool(body, "practicePassed", false);
             boolean att = bool(body, "attended", false);
+            Integer tg = nullableInt(body, "theoryGrade");
+            Integer pg = nullableInt(body, "practiceGrade");
             Integer g = nullableInt(body, "grade");
+            if (g == null) {
+                if (tg != null && pg != null) g = Math.round((tg + pg) / 2.0f);
+                else if (tg != null) g = tg;
+                else if (pg != null) g = pg;
+            }
             try (Connection c = DatabaseConnection.getConnection()) {
                 ensureCols(c);
                 int updated = 0;
                 try (PreparedStatement upd = c.prepareStatement(
-                        "UPDATE assignment_marks SET theory_passed = ?, practice_passed = ?, attended = ?, grade = ? WHERE assignment_id = ? AND student_id = ?")) {
+                        "UPDATE assignment_marks SET theory_passed = ?, practice_passed = ?, attended = ?, theory_grade = ?, practice_grade = ?, grade = ? WHERE assignment_id = ? AND student_id = ?")) {
                     upd.setInt(1, t ? 1 : 0);
                     upd.setInt(2, p ? 1 : 0);
                     upd.setInt(3, att ? 1 : 0);
-                    if (g != null) upd.setInt(4, g); else upd.setNull(4, Types.INTEGER);
-                    upd.setLong(5, aid);
-                    upd.setLong(6, sid);
+                    if (tg != null) upd.setInt(4, tg); else upd.setNull(4, Types.INTEGER);
+                    if (pg != null) upd.setInt(5, pg); else upd.setNull(5, Types.INTEGER);
+                    if (g != null) upd.setInt(6, g); else upd.setNull(6, Types.INTEGER);
+                    upd.setLong(7, aid);
+                    upd.setLong(8, sid);
                     updated = upd.executeUpdate();
                 }
                 if (updated == 0) {
                     try (PreparedStatement ins = c.prepareStatement(
-                            "INSERT INTO assignment_marks (assignment_id, student_id, theory_passed, practice_passed, attended, grade) VALUES (?, ?, ?, ?, ?, ?)")) {
+                            "INSERT INTO assignment_marks (assignment_id, student_id, theory_passed, practice_passed, attended, theory_grade, practice_grade, grade) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
                         ins.setLong(1, aid);
                         ins.setLong(2, sid);
                         ins.setInt(3, t ? 1 : 0);
                         ins.setInt(4, p ? 1 : 0);
                         ins.setInt(5, att ? 1 : 0);
-                        if (g != null) ins.setInt(6, g); else ins.setNull(6, Types.INTEGER);
+                        if (tg != null) ins.setInt(6, tg); else ins.setNull(6, Types.INTEGER);
+                        if (pg != null) ins.setInt(7, pg); else ins.setNull(7, Types.INTEGER);
+                        if (g != null) ins.setInt(8, g); else ins.setNull(8, Types.INTEGER);
                         ins.executeUpdate();
                     }
                 }
@@ -346,23 +404,33 @@ public class ApiServer implements AutoCloseable {
                 rs -> new StudentRow(rs.getLong(1), rs.getString(2), rs.getString(3) == null ? "" : rs.getString(3)));
         List<SessionRow> ses = rows(c, "SELECT id, session_date, session_type, title, COALESCE(split_mode,'BOTH') FROM class_sessions WHERE group_id = ? AND LOWER(COALESCE(title,'')) NOT LIKE '%проверка%' ORDER BY session_date, id", List.of(gid),
                 rs -> new SessionRow(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5)));
-        String wSql = hasCol(c, "assignments", "session_date")
-                ? "SELECT id, work_type, work_number, title, COALESCE(check_mode,'BOTH'), attachment_name, COALESCE(session_date,'') FROM assignments WHERE group_id = ? ORDER BY work_type, work_number, id"
-                : "SELECT id, work_type, work_number, title, COALESCE(check_mode,'BOTH'), attachment_name, '' FROM assignments WHERE group_id = ? ORDER BY work_type, work_number, id";
+
+        String dateExpr = hasCol(c, "assignments", "session_date") ? "COALESCE(session_date,'')" : "''";
+        String gradesExpr = hasCol(c, "assignments", "enable_grades") ? "COALESCE(enable_grades,0)" : "0";
+        String attDataExpr = hasCol(c, "assignments", "attachment_base64") ? "COALESCE(attachment_base64,'')" : "''";
+        String wSql = "SELECT id, work_type, work_number, title, COALESCE(check_mode,'BOTH'), " + gradesExpr + ", attachment_name, " + attDataExpr + ", " + dateExpr + " FROM assignments WHERE group_id = ? ORDER BY work_type, work_number, id";
         List<WorkRow> wks = rows(c, wSql, List.of(gid),
                 rs -> new WorkRow(rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getString(4), rs.getString(5),
-                        rs.getString(6) == null ? "" : rs.getString(6), rs.getString(7) == null ? "" : rs.getString(7)));
+                        rs.getInt(6) == 1,
+                        rs.getString(7) == null ? "" : rs.getString(7),
+                        rs.getString(8) == null ? "" : rs.getString(8),
+                        rs.getString(9) == null ? "" : rs.getString(9)));
 
         Map<Long, Map<Long, Boolean>> att = new LinkedHashMap<>();
         try (PreparedStatement ps = c.prepareStatement("SELECT sa.student_id, sa.session_id, sa.present FROM session_attendance sa JOIN class_sessions cs ON cs.id = sa.session_id WHERE cs.group_id = ? AND LOWER(COALESCE(cs.title,'')) NOT LIKE '%проверка%'")) {
             ps.setLong(1, gid); ResultSet rs = ps.executeQuery();
             while (rs.next()) att.computeIfAbsent(rs.getLong(1), k -> new LinkedHashMap<>()).put(rs.getLong(2), rs.getInt(3) == 1);
         }
+
         Map<Long, Map<Long, String>> marks = new LinkedHashMap<>();
         boolean hasAttCol = hasCol(c, "assignment_marks", "attended");
-        String mSql = hasAttCol
-                ? "SELECT am.student_id, am.assignment_id, am.theory_passed, am.practice_passed, am.grade, COALESCE(am.attended, 0) FROM assignment_marks am JOIN assignments a ON a.id = am.assignment_id WHERE a.group_id = ?"
-                : "SELECT am.student_id, am.assignment_id, am.theory_passed, am.practice_passed, am.grade, 0 FROM assignment_marks am JOIN assignments a ON a.id = am.assignment_id WHERE a.group_id = ?";
+        boolean hasTgCol = hasCol(c, "assignment_marks", "theory_grade");
+        boolean hasPgCol = hasCol(c, "assignment_marks", "practice_grade");
+        String mSql = "SELECT am.student_id, am.assignment_id, am.theory_passed, am.practice_passed, am.grade, "
+                + (hasAttCol ? "COALESCE(am.attended, 0)" : "0") + ", "
+                + (hasTgCol ? "am.theory_grade" : "NULL") + ", "
+                + (hasPgCol ? "am.practice_grade" : "NULL")
+                + " FROM assignment_marks am JOIN assignments a ON a.id = am.assignment_id WHERE a.group_id = ?";
         try (PreparedStatement ps = c.prepareStatement(mSql)) {
             ps.setLong(1, gid); ResultSet rs = ps.executeQuery();
             while (rs.next()) {
@@ -370,67 +438,145 @@ public class ApiServer implements AutoCloseable {
                 boolean p = rs.getInt(4) == 1;
                 boolean aFlag = rs.getInt(6) == 1;
                 Object g = rs.getObject(5);
+                Object tg = rs.getObject(7);
+                Object pg = rs.getObject(8);
                 marks.computeIfAbsent(rs.getLong(1), k -> new LinkedHashMap<>()).put(rs.getLong(2),
-                        "{\"theoryPassed\":" + t + ",\"practicePassed\":" + p + ",\"attended\":" + aFlag + ",\"grade\":" + (g == null ? "null" : ((Number) g).intValue()) + "}");
+                        "{\"theoryPassed\":" + t
+                                + ",\"practicePassed\":" + p
+                                + ",\"attended\":" + aFlag
+                                + ",\"theoryGrade\":" + (tg == null ? "null" : ((Number) tg).intValue())
+                                + ",\"practiceGrade\":" + (pg == null ? "null" : ((Number) pg).intValue())
+                                + ",\"grade\":" + (g == null ? "null" : ((Number) g).intValue()) + "}");
             }
         }
         String stJ = "[" + String.join(",", sts.stream().map(s -> "{\"id\":" + s.id() + ",\"fullName\":\"" + esc(s.name()) + "\",\"cardId\":" + (s.card().isEmpty() ? "null" : "\"" + esc(s.card()) + "\"") + "}").toList()) + "]";
         String seJ = "[" + String.join(",", ses.stream().map(s -> "{\"id\":" + s.id() + ",\"sessionDate\":\"" + esc(s.date()) + "\",\"sessionType\":\"" + esc(s.type()) + "\",\"title\":\"" + esc(s.title()) + "\",\"splitMode\":\"" + esc(s.mode()) + "\"}").toList()) + "]";
-        String woJ = "[" + String.join(",", wks.stream().map(w -> "{\"id\":" + w.id() + ",\"workType\":\"" + esc(w.type()) + "\",\"workNumber\":" + w.num() + ",\"title\":\"" + esc(w.title()) + "\",\"sessionDate\":\"" + esc(w.sessionDate()) + "\",\"checkMode\":\"" + esc(w.mode()) + "\",\"attachmentName\":" + (w.file().isEmpty() ? "null" : "\"" + esc(w.file()) + "\"") + "}").toList()) + "]";
+        String woJ = "[" + String.join(",", wks.stream().map(w -> "{\"id\":" + w.id() + ",\"workType\":\"" + esc(w.type()) + "\",\"workNumber\":" + w.num() + ",\"title\":\"" + esc(w.title()) + "\",\"sessionDate\":\"" + esc(w.sessionDate()) + "\",\"checkMode\":\"" + esc(w.mode()) + "\",\"enableGrades\":" + w.enableGrades() + ",\"attachmentName\":" + (w.file().isEmpty() ? "null" : "\"" + esc(w.file()) + "\"") + ",\"attachmentBase64\":" + (w.fileData().isEmpty() ? "null" : "\"" + esc(w.fileData()) + "\"") + "}").toList()) + "]";
         return "{\"group\":{\"id\":" + gid + ",\"name\":\"" + esc(gName) + "\"},\"students\":" + stJ + ",\"sessions\":" + seJ + ",\"assignments\":" + woJ + ",\"attendance\":" + mapJson(att, String::valueOf) + ",\"assignmentMarks\":" + mapJson(marks, v -> v) + "}";
+    }
+
+    private List<StudentStatItem> computeStudentStats(Connection c, long gid, String gName) throws SQLException {
+        List<StudentRow> sts = rows(c, "SELECT id, full_name, '' FROM students s WHERE " + stCond() + " ORDER BY id", List.of(gid, gName),
+                rs -> new StudentRow(rs.getLong(1), rs.getString(2), ""));
+        int manualSess = countInt(c, "SELECT COUNT(*) FROM class_sessions WHERE group_id = ? AND LOWER(COALESCE(title,'')) NOT LIKE '%проверка%'", gid);
+        String gradesExpr = hasCol(c, "assignments", "enable_grades") ? "COALESCE(enable_grades,0)" : "0";
+        List<StatWorkRow> wks = rows(c, "SELECT id, work_type, COALESCE(check_mode,'BOTH'), " + gradesExpr + " FROM assignments WHERE group_id = ?", List.of(gid),
+                rs -> new StatWorkRow(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getInt(4) == 1));
+        var labs = wks.stream().filter(w -> !"PRACTICE".equalsIgnoreCase(w.type())).toList();
+        var pracs = wks.stream().filter(w -> "PRACTICE".equalsIgnoreCase(w.type())).toList();
+        int totalUnits = manualSess + wks.size();
+        boolean hasAttCol = hasCol(c, "assignment_marks", "attended");
+
+        List<StudentStatItem> list = new ArrayList<>();
+        for (StudentRow s : sts) {
+            long sid = s.id();
+            int presSess = countInt(c, "SELECT COUNT(*) FROM session_attendance sa JOIN class_sessions cs ON cs.id = sa.session_id WHERE cs.group_id = ? AND LOWER(COALESCE(cs.title,'')) NOT LIKE '%проверка%' AND sa.student_id = ? AND sa.present = 1", gid, sid);
+            int presWork = hasAttCol
+                    ? countInt(c, "SELECT COUNT(*) FROM assignment_marks am JOIN assignments a ON a.id = am.assignment_id WHERE a.group_id = ? AND am.student_id = ? AND am.attended = 1", gid, sid)
+                    : 0;
+            double attPct = totalUnits > 0 ? (presSess + presWork) * 100.0 / totalUnits : 0.0;
+            double avgG = avgGrade(c, gid, sid);
+            list.add(new StudentStatItem(sid, s.name(), doneCount(c, sid, labs), labs.size(), doneCount(c, sid, pracs), pracs.size(), attPct, avgG));
+        }
+        return list;
     }
 
     private String groupStatsJson(Connection c, long gid) throws SQLException {
         String gName = groupName(c, gid);
-        List<StudentRow> sts = rows(c, "SELECT id, full_name, '' FROM students s WHERE " + stCond() + " ORDER BY id", List.of(gid, gName),
-                rs -> new StudentRow(rs.getLong(1), rs.getString(2), ""));
-        int totalSess = countInt(c, "SELECT COUNT(*) FROM class_sessions WHERE group_id = ? AND LOWER(COALESCE(title,'')) NOT LIKE '%проверка%'", gid);
-        List<StatWorkRow> wks = rows(c, "SELECT id, work_type, COALESCE(check_mode,'BOTH') FROM assignments WHERE group_id = ?", List.of(gid),
-                rs -> new StatWorkRow(rs.getLong(1), rs.getString(2), rs.getString(3)));
-        var labs = wks.stream().filter(w -> !"PRACTICE".equalsIgnoreCase(w.type())).toList();
-        var pracs = wks.stream().filter(w -> "PRACTICE".equalsIgnoreCase(w.type())).toList();
+        List<StudentStatItem> items = computeStudentStats(c, gid, gName);
+        int manualSess = countInt(c, "SELECT COUNT(*) FROM class_sessions WHERE group_id = ? AND LOWER(COALESCE(title,'')) NOT LIKE '%проверка%'", gid);
+        int totalWorks = countInt(c, "SELECT COUNT(*) FROM assignments WHERE group_id = ?", gid);
+        int totalSessions = manualSess + totalWorks;
 
-        double sumAtt = 0, sumGrade = 0; int graded = 0;
+        double sumAtt = 0, sumGrade = 0;
+        int graded = 0;
         List<String> out = new ArrayList<>();
-        for (StudentRow s : sts) {
-            long sid = s.id();
-            int pres = countInt(c, "SELECT COUNT(*) FROM session_attendance sa JOIN class_sessions cs ON cs.id = sa.session_id WHERE cs.group_id = ? AND LOWER(COALESCE(cs.title,'')) NOT LIKE '%проверка%' AND sa.student_id = ? AND sa.present = 1", gid, sid);
-            double attPct = totalSess > 0 ? pres * 100.0 / totalSess : 0.0;
-            double avgG = avgGrade(c, gid, sid);
-            sumAtt += attPct;
-            if (avgG > 0) { sumGrade += avgG; graded++; }
-            out.add("{\"id\":" + sid + ",\"fullName\":\"" + esc(s.name()) + "\",\"labsCompleted\":" + doneCount(c, sid, labs) + ",\"labsTotal\":" + labs.size() + ",\"practicesCompleted\":" + doneCount(c, sid, pracs) + ",\"practicesTotal\":" + pracs.size() + ",\"attendancePercent\":" + attPct + ",\"averageGrade\":" + avgG + "}");
+        for (StudentStatItem st : items) {
+            sumAtt += st.attPct();
+            if (st.avgGrade() > 0) { sumGrade += st.avgGrade(); graded++; }
+            out.add("{\"id\":" + st.id() + ",\"fullName\":\"" + esc(st.name()) + "\",\"labsCompleted\":" + st.labsDone()
+                    + ",\"labsTotal\":" + st.labsTotal() + ",\"practicesCompleted\":" + st.pracsDone()
+                    + ",\"practicesTotal\":" + st.pracsTotal() + ",\"attendancePercent\":" + st.attPct()
+                    + ",\"averageGrade\":" + st.avgGrade() + "}");
         }
-        double gAtt = sts.isEmpty() ? 0.0 : sumAtt / sts.size();
+        double gAtt = items.isEmpty() ? 0.0 : sumAtt / items.size();
         double gGrade = graded == 0 ? 0.0 : sumGrade / graded;
-        return "{\"groupId\":" + gid + ",\"groupName\":\"" + esc(gName) + "\",\"totalStudents\":" + sts.size() + ",\"totalSessions\":" + totalSess + ",\"groupAttendancePercent\":" + gAtt + ",\"groupAverageGrade\":" + gGrade + ",\"students\":[" + String.join(",", out) + "]}";
+        return "{\"groupId\":" + gid + ",\"groupName\":\"" + esc(gName) + "\",\"totalStudents\":" + items.size()
+                + ",\"totalSessions\":" + totalSessions + ",\"groupAttendancePercent\":" + gAtt
+                + ",\"groupAverageGrade\":" + gGrade + ",\"students\":[" + String.join(",", out) + "]}";
     }
 
     private String studentStatsJson(Connection c, long gid, long sid) throws SQLException {
-        String gStats = groupStatsJson(c, gid);
-        String name = "Студент";
-        try (PreparedStatement ps = c.prepareStatement("SELECT full_name FROM students WHERE id = ?")) {
-            ps.setLong(1, sid); ResultSet rs = ps.executeQuery(); if (rs.next()) name = rs.getString(1);
+        String gName = groupName(c, gid);
+        List<StudentStatItem> items = computeStudentStats(c, gid, gName);
+        double sumAtt = 0, sumGrade = 0; int graded = 0;
+        StudentStatItem target = null;
+        for (StudentStatItem st : items) {
+            sumAtt += st.attPct();
+            if (st.avgGrade() > 0) { sumGrade += st.avgGrade(); graded++; }
+            if (st.id() == sid) target = st;
         }
-        int totalSess = countInt(c, "SELECT COUNT(*) FROM class_sessions WHERE group_id = ? AND LOWER(COALESCE(title,'')) NOT LIKE '%проверка%'", gid);
-        int pres = countInt(c, "SELECT COUNT(*) FROM session_attendance sa JOIN class_sessions cs ON cs.id = sa.session_id WHERE cs.group_id = ? AND LOWER(COALESCE(cs.title,'')) NOT LIKE '%проверка%' AND sa.student_id = ? AND sa.present = 1", gid, sid);
-        List<StatWorkRow> wks = rows(c, "SELECT id, work_type, COALESCE(check_mode,'BOTH') FROM assignments WHERE group_id = ?", List.of(gid),
-                rs -> new StatWorkRow(rs.getLong(1), rs.getString(2), rs.getString(3)));
-        var labs = wks.stream().filter(w -> !"PRACTICE".equalsIgnoreCase(w.type())).toList();
-        var pracs = wks.stream().filter(w -> "PRACTICE".equalsIgnoreCase(w.type())).toList();
-        return "{\"studentId\":" + sid + ",\"fullName\":\"" + esc(name) + "\",\"groupName\":\"" + esc(groupName(c, gid)) + "\",\"labsCompleted\":" + doneCount(c, sid, labs) + ",\"labsTotal\":" + labs.size() + ",\"practicesCompleted\":" + doneCount(c, sid, pracs) + ",\"practicesTotal\":" + pracs.size() + ",\"attendancePercent\":" + (totalSess > 0 ? pres * 100.0 / totalSess : 0.0) + ",\"averageGrade\":" + avgGrade(c, gid, sid) + ",\"groupAttendancePercent\":" + dbl(gStats, "groupAttendancePercent", 0.0) + ",\"groupAverageGrade\":" + dbl(gStats, "groupAverageGrade", 0.0) + "}";
+        double gAtt = items.isEmpty() ? 0.0 : sumAtt / items.size();
+        double gGrade = graded == 0 ? 0.0 : sumGrade / graded;
+        if (target == null) {
+            String name = "Студент";
+            try (PreparedStatement ps = c.prepareStatement("SELECT full_name FROM students WHERE id = ?")) {
+                ps.setLong(1, sid); ResultSet rs = ps.executeQuery(); if (rs.next()) name = rs.getString(1);
+            }
+            target = new StudentStatItem(sid, name, 0, 0, 0, 0, 0.0, 0.0);
+        }
+        return "{\"studentId\":" + sid + ",\"fullName\":\"" + esc(target.name()) + "\",\"groupName\":\"" + esc(gName)
+                + "\",\"labsCompleted\":" + target.labsDone() + ",\"labsTotal\":" + target.labsTotal()
+                + ",\"practicesCompleted\":" + target.pracsDone() + ",\"practicesTotal\":" + target.pracsTotal()
+                + ",\"attendancePercent\":" + target.attPct() + ",\"averageGrade\":" + target.avgGrade()
+                + ",\"groupAttendancePercent\":" + gAtt + ",\"groupAverageGrade\":" + gGrade + "}";
     }
 
     private int doneCount(Connection c, long sid, List<StatWorkRow> wks) throws SQLException {
         int n = 0;
+        boolean hasTg = hasCol(c, "assignment_marks", "theory_grade");
+        boolean hasPg = hasCol(c, "assignment_marks", "practice_grade");
         for (StatWorkRow w : wks) {
-            try (PreparedStatement ps = c.prepareStatement("SELECT theory_passed, practice_passed FROM assignment_marks WHERE assignment_id = ? AND student_id = ?")) {
+            String sql = "SELECT theory_passed, practice_passed, grade, "
+                    + (hasTg ? "theory_grade" : "NULL") + ", "
+                    + (hasPg ? "practice_grade" : "NULL")
+                    + " FROM assignment_marks WHERE assignment_id = ? AND student_id = ?";
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
                 ps.setLong(1, w.id()); ps.setLong(2, sid);
                 ResultSet rs = ps.executeQuery();
                 if (rs.next()) {
-                    boolean t = rs.getInt(1) == 1, p = rs.getInt(2) == 1;
-                    boolean ok = switch (w.mode()) { case "THEORY_ONLY" -> t; case "PRACTICE_ONLY" -> p; default -> t && p; };
-                    if (ok) n++;
+                    boolean t = rs.getInt(1) == 1;
+                    boolean p = rs.getInt(2) == 1;
+                    Integer g = rs.getObject(3) != null ? ((Number) rs.getObject(3)).intValue() : null;
+                    Integer tg = rs.getObject(4) != null ? ((Number) rs.getObject(4)).intValue() : null;
+                    Integer pg = rs.getObject(5) != null ? ((Number) rs.getObject(5)).intValue() : null;
+
+                    boolean passedByCheck = switch (w.mode()) {
+                        case "THEORY_ONLY" -> t;
+                        case "PRACTICE_ONLY" -> p;
+                        default -> t && p;
+                    };
+
+                    if (w.enableGrades()) {
+                        boolean hasAnyGrade = (tg != null || pg != null || g != null);
+                        if (hasAnyGrade) {
+                            boolean okGrade = switch (w.mode()) {
+                                case "THEORY_ONLY" -> (tg != null ? tg >= 3 : (g != null && g >= 3));
+                                case "PRACTICE_ONLY" -> (pg != null ? pg >= 3 : (g != null && g >= 3));
+                                default -> {
+                                    boolean tOk = tg != null ? tg >= 3 : true;
+                                    boolean pOk = pg != null ? pg >= 3 : true;
+                                    boolean gOk = g != null ? g >= 3 : true;
+                                    yield (tg != null || pg != null) ? (tOk && pOk) : gOk;
+                                }
+                            };
+                            if (passedByCheck && okGrade) n++;
+                        } else if (passedByCheck) {
+                            n++;
+                        }
+                    } else if (passedByCheck) {
+                        n++;
+                    }
                 }
             }
         }
@@ -438,22 +584,246 @@ public class ApiServer implements AutoCloseable {
     }
 
     private double avgGrade(Connection c, long gid, long sid) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement("SELECT AVG(am.grade) FROM assignment_marks am JOIN assignments a ON a.id = am.assignment_id WHERE a.group_id = ? AND am.student_id = ? AND am.grade IS NOT NULL")) {
+        boolean hasTg = hasCol(c, "assignment_marks", "theory_grade");
+        boolean hasPg = hasCol(c, "assignment_marks", "practice_grade");
+        String sql = "SELECT grade, " + (hasTg ? "theory_grade" : "NULL") + ", " + (hasPg ? "practice_grade" : "NULL")
+                + " FROM assignment_marks am JOIN assignments a ON a.id = am.assignment_id WHERE a.group_id = ? AND am.student_id = ?";
+        double sum = 0.0;
+        int cnt = 0;
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setLong(1, gid); ps.setLong(2, sid);
             ResultSet rs = ps.executeQuery();
-            return rs.next() && rs.getObject(1) != null ? rs.getDouble(1) : 0.0;
+            while (rs.next()) {
+                Integer g = rs.getObject(1) != null ? ((Number) rs.getObject(1)).intValue() : null;
+                Integer tg = rs.getObject(2) != null ? ((Number) rs.getObject(2)).intValue() : null;
+                Integer pg = rs.getObject(3) != null ? ((Number) rs.getObject(3)).intValue() : null;
+                if (tg != null || pg != null) {
+                    if (tg != null) { sum += tg; cnt++; }
+                    if (pg != null) { sum += pg; cnt++; }
+                } else if (g != null) {
+                    sum += g;
+                    cnt++;
+                }
+            }
         }
+        return cnt == 0 ? 0.0 : sum / cnt;
+    }
+
+    private String asciiBar(double pct) {
+        int clamped = (int) Math.max(0, Math.min(100, Math.round(pct)));
+        int blocks = clamped / 5;
+        return "█".repeat(blocks) + "░".repeat(20 - blocks) + " " + clamped + "%";
     }
 
     private String groupCsv(Connection c, long gid) throws SQLException {
         String gName = groupName(c, gid);
-        List<String> out = new ArrayList<>(List.of("Группа;\"" + gName.replace("\"", "\"\"") + "\"", "№;Студент;Карта"));
-        try (PreparedStatement ps = c.prepareStatement("SELECT full_name, COALESCE(card_id,'') FROM students s WHERE " + stCond() + " ORDER BY id")) {
-            ps.setLong(1, gid); ps.setString(2, gName);
-            ResultSet rs = ps.executeQuery(); int idx = 1;
-            while (rs.next()) out.add((idx++) + ";\"" + rs.getString(1).replace("\"", "\"\"") + "\";\"" + rs.getString(2).replace("\"", "\"\"") + "\"");
+        List<StudentStatItem> items = computeStudentStats(c, gid, gName);
+        double sumAtt = 0, sumGrade = 0; int graded = 0;
+        for (StudentStatItem st : items) {
+            sumAtt += st.attPct();
+            if (st.avgGrade() > 0) { sumGrade += st.avgGrade(); graded++; }
+        }
+        double gAtt = items.isEmpty() ? 0.0 : sumAtt / items.size();
+        double gGrade = graded == 0 ? 0.0 : sumGrade / graded;
+
+        List<String> out = new ArrayList<>();
+        out.add("Общая статистика группы;\"" + gName.replace("\"", "\"\"") + "\"");
+        out.add("Всего студентов;" + items.size());
+        out.add("Средняя посещаемость группы (%);" + String.format(Locale.US, "%.1f", gAtt));
+        out.add("Средний балл группы;" + String.format(Locale.US, "%.2f", gGrade));
+        out.add("");
+        out.add("№;Студент;Лабы сдано;Лабы всего;Практики сдано;Практики всего;Успешность (%);График успешности;Посещаемость (%);График посещаемости;Средний балл");
+        int idx = 1;
+        for (StudentStatItem st : items) {
+            int totalDone = st.labsDone() + st.pracsDone();
+            int totalAll = st.labsTotal() + st.pracsTotal();
+            double successPct = totalAll > 0 ? totalDone * 100.0 / totalAll : 0.0;
+            out.add((idx++) + ";\"" + st.name().replace("\"", "\"\"") + "\";"
+                    + st.labsDone() + ";" + st.labsTotal() + ";"
+                    + st.pracsDone() + ";" + st.pracsTotal() + ";"
+                    + String.format(Locale.US, "%.1f", successPct) + ";\"" + asciiBar(successPct) + "\";"
+                    + String.format(Locale.US, "%.1f", st.attPct()) + ";\"" + asciiBar(st.attPct()) + "\";"
+                    + String.format(Locale.US, "%.2f", st.avgGrade()));
         }
         return "\uFEFF" + String.join("\n", out);
+    }
+
+    private byte[] groupXlsx(Connection c, long gid) throws SQLException, IOException {
+        String gName = groupName(c, gid);
+        List<StudentStatItem> items = computeStudentStats(c, gid, gName);
+        double sumAtt = 0, sumGrade = 0; int graded = 0;
+        for (StudentStatItem st : items) {
+            sumAtt += st.attPct();
+            if (st.avgGrade() > 0) { sumGrade += st.avgGrade(); graded++; }
+        }
+        double gAtt = items.isEmpty() ? 0.0 : sumAtt / items.size();
+        double gGrade = graded == 0 ? 0.0 : sumGrade / graded;
+
+        int startRow = 7;
+        int endRow = Math.max(startRow, startRow + items.size() - 1);
+
+        StringBuilder sheet = new StringBuilder();
+        sheet.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+             .append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
+             .append("<sheetData>");
+        sheet.append(xmlRow(1, List.of("Общая статистика группы", gName), List.of()));
+        sheet.append(xmlRow(2, List.of("Всего студентов"), List.of((double) items.size())));
+        sheet.append(xmlRow(3, List.of("Средняя посещаемость группы (%)"), List.of(round1(gAtt))));
+        sheet.append(xmlRow(4, List.of("Средний балл группы"), List.of(round2(gGrade))));
+        sheet.append(xmlRow(6, List.of("№", "Студент", "Лабы сдано", "Лабы всего", "Практики сдано", "Практики всего", "Успешность (%)", "Посещаемость (%)", "Средний балл"), List.of()));
+
+        int r = startRow;
+        int idx = 1;
+        for (StudentStatItem st : items) {
+            int totalDone = st.labsDone() + st.pracsDone();
+            int totalAll = st.labsTotal() + st.pracsTotal();
+            double successPct = totalAll > 0 ? totalDone * 100.0 / totalAll : 0.0;
+            sheet.append(xmlRowMixed(r++, idx++, st.name(),
+                    st.labsDone(), st.labsTotal(), st.pracsDone(), st.pracsTotal(),
+                    round1(successPct), round1(st.attPct()), round2(st.avgGrade())));
+        }
+        if (items.isEmpty()) {
+            sheet.append(xmlRowMixed(startRow, 1, "Нет данных", 0, 0, 0, 0, 0.0, 0.0, 0.0));
+        }
+        sheet.append("</sheetData><drawing r:id=\"rId1\"/></worksheet>");
+
+        String drawing = """
+                <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                  <xdr:twoCellAnchor>
+                    <xdr:from><xdr:col>10</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+                    <xdr:to><xdr:col>24</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>32</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+                    <xdr:graphicFrame macro="">
+                      <xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="График успешности и посещаемости"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
+                      <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>
+                      <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">
+                        <c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1"/>
+                      </a:graphicData></a:graphic>
+                    </xdr:graphicFrame>
+                    <xdr:clientData/>
+                  </xdr:twoCellAnchor>
+                </xdr:wsDr>
+                """;
+
+        String chart = String.format(Locale.US, """
+                <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                  <c:chart>
+                    <c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Успешность и посещаемость студентов (%%)</a:t></a:r></a:p></c:rich></c:tx></c:title>
+                    <c:plotArea>
+                      <c:layout/>
+                      <c:barChart>
+                        <c:barDir val="col"/>
+                        <c:grouping val="clustered"/>
+                        <c:ser>
+                          <c:idx val="0"/><c:order val="0"/>
+                          <c:tx><c:strRef><c:f>'Статистика'!$G$6</c:f></c:strRef></c:tx>
+                          <c:cat><c:strRef><c:f>'Статистика'!$B$%d:$B$%d</c:f></c:strRef></c:cat>
+                          <c:val><c:numRef><c:f>'Статистика'!$G$%d:$G$%d</c:f></c:numRef></c:val>
+                        </c:ser>
+                        <c:ser>
+                          <c:idx val="1"/><c:order val="1"/>
+                          <c:tx><c:strRef><c:f>'Статистика'!$H$6</c:f></c:strRef></c:tx>
+                          <c:cat><c:strRef><c:f>'Статистика'!$B$%d:$B$%d</c:f></c:strRef></c:cat>
+                          <c:val><c:numRef><c:f>'Статистика'!$H$%d:$H$%d</c:f></c:numRef></c:val>
+                        </c:ser>
+                        <c:axId val="1"/><c:axId val="2"/>
+                      </c:barChart>
+                      <c:catAx><c:axId val="1"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>
+                      <c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/><c:min val="0"/><c:max val="100"/></c:scaling><c:axPos val="l"/><c:crossAx val="1"/></c:valAx>
+                    </c:plotArea>
+                    <c:legend><c:legendPos val="b"/></c:legend>
+                  </c:chart>
+                </c:chartSpace>
+                """, startRow, endRow, startRow, endRow, startRow, endRow, startRow, endRow);
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(baos)) {
+            addZip(zos, "[Content_Types].xml", """
+                    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+                      <Default Extension="xml" ContentType="application/xml"/>
+                      <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+                      <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+                      <Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>
+                      <Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>
+                    </Types>
+                    """);
+            addZip(zos, "_rels/.rels", """
+                    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+                    </Relationships>
+                    """);
+            addZip(zos, "xl/workbook.xml", """
+                    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                    <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                      <sheets><sheet name="Статистика" sheetId="1" r:id="rId1"/></sheets>
+                    </workbook>
+                    """);
+            addZip(zos, "xl/_rels/workbook.xml.rels", """
+                    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+                    </Relationships>
+                    """);
+            addZip(zos, "xl/worksheets/sheet1.xml", sheet.toString());
+            addZip(zos, "xl/worksheets/_rels/sheet1.xml.rels", """
+                    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+                    </Relationships>
+                    """);
+            addZip(zos, "xl/drawings/drawing1.xml", drawing);
+            addZip(zos, "xl/drawings/_rels/drawing1.xml.rels", """
+                    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>
+                    </Relationships>
+                    """);
+            addZip(zos, "xl/charts/chart1.xml", chart);
+        }
+        return baos.toByteArray();
+    }
+
+    private void addZip(ZipOutputStream zos, String name, String content) throws IOException {
+        zos.putNextEntry(new ZipEntry(name));
+        zos.write(content.trim().getBytes(StandardCharsets.UTF_8));
+        zos.closeEntry();
+    }
+
+    private String xmlRow(int r, List<String> strings, List<Double> nums) {
+        StringBuilder sb = new StringBuilder("<row r=\"" + r + "\">");
+        int col = 0;
+        for (String s : strings) {
+            sb.append("<c r=\"").append(colName(col++)).append(r).append("\" t=\"inlineStr\"><is><t>").append(xmlEsc(s)).append("</t></is></c>");
+        }
+        for (Double d : nums) {
+            sb.append("<c r=\"").append(colName(col++)).append(r).append("\"><v>").append(d).append("</v></c>");
+        }
+        return sb.append("</row>").toString();
+    }
+
+    private String xmlRowMixed(int r, int idx, String name, int ld, int lt, int pd, int pt, double succ, double att, double avg) {
+        return "<row r=\"" + r + "\">"
+                + "<c r=\"A" + r + "\"><v>" + idx + "</v></c>"
+                + "<c r=\"B" + r + "\" t=\"inlineStr\"><is><t>" + xmlEsc(name) + "</t></is></c>"
+                + "<c r=\"C" + r + "\"><v>" + ld + "</v></c>"
+                + "<c r=\"D" + r + "\"><v>" + lt + "</v></c>"
+                + "<c r=\"E" + r + "\"><v>" + pd + "</v></c>"
+                + "<c r=\"F" + r + "\"><v>" + pt + "</v></c>"
+                + "<c r=\"G" + r + "\"><v>" + succ + "</v></c>"
+                + "<c r=\"H" + r + "\"><v>" + att + "</v></c>"
+                + "<c r=\"I" + r + "\"><v>" + avg + "</v></c>"
+                + "</row>";
+    }
+
+    private String colName(int idx) { return String.valueOf((char) ('A' + idx)); }
+    private double round1(double v) { return Math.round(v * 10.0) / 10.0; }
+    private double round2(double v) { return Math.round(v * 100.0) / 100.0; }
+    private String xmlEsc(String s) {
+        return s == null ? "" : s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
     }
 
     private String stCond() { return "s.group_id = ? OR (s.group_id IS NULL AND s.group_name = ?)"; }
@@ -505,9 +875,14 @@ public class ApiServer implements AutoCloseable {
                 "ALTER TABLE students ADD COLUMN group_id INTEGER",
                 "ALTER TABLE class_sessions ADD COLUMN split_mode TEXT DEFAULT 'BOTH'",
                 "ALTER TABLE assignments ADD COLUMN check_mode TEXT DEFAULT 'BOTH'",
+                "ALTER TABLE assignments ADD COLUMN enable_grades INTEGER DEFAULT 0",
                 "ALTER TABLE assignments ADD COLUMN session_id INTEGER",
                 "ALTER TABLE assignments ADD COLUMN session_date TEXT",
+                "ALTER TABLE assignments ADD COLUMN attachment_name TEXT",
+                "ALTER TABLE assignments ADD COLUMN attachment_base64 TEXT",
                 "ALTER TABLE assignment_marks ADD COLUMN attended INTEGER DEFAULT 0",
+                "ALTER TABLE assignment_marks ADD COLUMN theory_grade INTEGER",
+                "ALTER TABLE assignment_marks ADD COLUMN practice_grade INTEGER",
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_marks_pair ON assignment_marks(assignment_id, student_id)",
                 "DELETE FROM session_attendance WHERE session_id IN (SELECT id FROM class_sessions WHERE LOWER(COALESCE(title,'')) LIKE '%проверка%')",
                 "DELETE FROM class_sessions WHERE LOWER(COALESCE(title,'')) LIKE '%проверка%'"
@@ -570,21 +945,40 @@ public class ApiServer implements AutoCloseable {
         try (OutputStream os = ex.getResponseBody()) { os.write(b); }
     }
     private String str(String j, String k, String def) { String v = nullableStr(j, k); return v != null ? v : def; }
+
     private String nullableStr(String j, String k) {
         if (j == null) return null;
-        Matcher m = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*(null|\\\"(?:\\\\.|[^\\\"\\\\])*\\\")").matcher(j);
-        if (!m.find() || "null".equals(m.group(1))) return null;
-        String raw = m.group(1).substring(1, m.group(1).length() - 1);
-        StringBuilder out = new StringBuilder(raw.length());
-        for (int i = 0; i < raw.length(); i++) {
-            char ch = raw.charAt(i);
-            if (ch == '\\' && i + 1 < raw.length()) {
-                char nxt = raw.charAt(++i);
-                out.append(switch (nxt) { case 'n' -> '\n'; case 'r' -> '\r'; case 't' -> '\t'; default -> nxt; });
-            } else out.append(ch);
+        String needle = "\"" + k + "\"";
+        int idx = 0;
+        while ((idx = j.indexOf(needle, idx)) >= 0) {
+            int pos = idx + needle.length();
+            while (pos < j.length() && Character.isWhitespace(j.charAt(pos))) pos++;
+            if (pos < j.length() && j.charAt(pos) == ':') {
+                pos++;
+                while (pos < j.length() && Character.isWhitespace(j.charAt(pos))) pos++;
+                if (j.startsWith("null", pos)) return null;
+                if (pos < j.length() && j.charAt(pos) == '"') {
+                    pos++;
+                    StringBuilder out = new StringBuilder();
+                    while (pos < j.length()) {
+                        char ch = j.charAt(pos++);
+                        if (ch == '\\' && pos < j.length()) {
+                            char nxt = j.charAt(pos++);
+                            out.append(switch (nxt) { case 'n' -> '\n'; case 'r' -> '\r'; case 't' -> '\t'; default -> nxt; });
+                        } else if (ch == '"') {
+                            return out.toString();
+                        } else {
+                            out.append(ch);
+                        }
+                    }
+                    return out.toString();
+                }
+            }
+            idx += needle.length();
         }
-        return out.toString();
+        return null;
     }
+
     private long num(String j, String k, long def) {
         if (j == null) return def;
         Matcher m = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*(-?\\d+)").matcher(j);
@@ -594,11 +988,6 @@ public class ApiServer implements AutoCloseable {
         if (j == null) return null;
         Matcher m = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*(null|-?\\d+)").matcher(j);
         return (!m.find() || "null".equals(m.group(1))) ? null : Integer.parseInt(m.group(1));
-    }
-    private double dbl(String j, String k, double def) {
-        if (j == null) return def;
-        Matcher m = Pattern.compile("\"" + Pattern.quote(k) + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)").matcher(j);
-        return m.find() ? Double.parseDouble(m.group(1)) : def;
     }
     private boolean bool(String j, String k, boolean def) {
         if (j == null) return def;

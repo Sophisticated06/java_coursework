@@ -152,6 +152,17 @@ const render = {
     topHeaderHtml += `</tr>`;
     subHeaderHtml += `</tr>`;
 
+    const gradeOptionsHtml = (selectedVal) => {
+      const cur = selectedVal == null ? "" : String(selectedVal);
+      return `
+        <option value="" ${cur === "" ? "selected" : ""}>—</option>
+        <option value="5" ${cur === "5" ? "selected" : ""}>5</option>
+        <option value="4" ${cur === "4" ? "selected" : ""}>4</option>
+        <option value="3" ${cur === "3" ? "selected" : ""}>3</option>
+        <option value="2" ${cur === "2" ? "selected" : ""}>2</option>
+      `;
+    };
+
     let bodyHtml = "";
     students.forEach((st, idx) => {
       const markRow = board.assignmentMarks?.[st.id] || {};
@@ -180,15 +191,31 @@ const render = {
 
       assignments.forEach((a, i) => {
         const mode = workModes[i];
-        const m = markRow[a.id] || { theoryPassed: false, practicePassed: false, attended: false, grade: null };
+        const showGrades = Boolean(a.enableGrades);
+        const m = markRow[a.id] || {
+          theoryPassed: false,
+          practicePassed: false,
+          attended: false,
+          theoryGrade: null,
+          practiceGrade: null,
+          grade: null
+        };
 
         if (mode === "BOTH") {
+          const tGradeVal = m.theoryGrade ?? m.grade ?? null;
+          const pGradeVal = m.practiceGrade ?? m.grade ?? null;
           bodyHtml += `
             <td>
-              <input type="checkbox" class="work-cb" data-assignment-id="${a.id}" data-student-id="${st.id}" data-part="THEORY" ${m.theoryPassed ? "checked" : ""} />
+              <div class="cell-check-wrap">
+                <input type="checkbox" class="work-cb theory-cb" data-assignment-id="${a.id}" data-student-id="${st.id}" data-part="THEORY" ${m.theoryPassed ? "checked" : ""} />
+                ${showGrades ? `<select class="mini-grade-select" data-assignment-id="${a.id}" data-student-id="${st.id}" data-part="THEORY" title="Оценка за теорию (2-5)">${gradeOptionsHtml(tGradeVal)}</select>` : ""}
+              </div>
             </td>
             <td>
-              <input type="checkbox" class="work-cb" data-assignment-id="${a.id}" data-student-id="${st.id}" data-part="PRACTICE" ${m.practicePassed ? "checked" : ""} />
+              <div class="cell-check-wrap">
+                <input type="checkbox" class="work-cb practice-cb" data-assignment-id="${a.id}" data-student-id="${st.id}" data-part="PRACTICE" ${m.practicePassed ? "checked" : ""} />
+                ${showGrades ? `<select class="mini-grade-select" data-assignment-id="${a.id}" data-student-id="${st.id}" data-part="PRACTICE" title="Оценка за практику (2-5)">${gradeOptionsHtml(pGradeVal)}</select>` : ""}
+              </div>
             </td>
           `;
         } else {
@@ -196,10 +223,16 @@ const render = {
           const passed = part === "PRACTICE"
             ? Boolean(m.practicePassed)
             : Boolean(m.theoryPassed);
+          const gradeVal = part === "PRACTICE"
+            ? (m.practiceGrade ?? m.grade ?? null)
+            : (m.theoryGrade ?? m.grade ?? null);
 
           bodyHtml += `
             <td>
-              <input type="checkbox" class="work-cb" data-assignment-id="${a.id}" data-student-id="${st.id}" data-part="${part}" ${passed ? "checked" : ""} />
+              <div class="cell-check-wrap">
+                <input type="checkbox" class="work-cb ${part === "PRACTICE" ? "practice-cb" : "theory-cb"}" data-assignment-id="${a.id}" data-student-id="${st.id}" data-part="${part}" ${passed ? "checked" : ""} />
+                ${showGrades ? `<select class="mini-grade-select" data-assignment-id="${a.id}" data-student-id="${st.id}" data-part="${part}" title="Оценка (2-5)">${gradeOptionsHtml(gradeVal)}</select>` : ""}
+              </div>
             </td>
           `;
         }
@@ -241,6 +274,18 @@ const render = {
           cb.checked
         )
       );
+    });
+
+    table.querySelectorAll(".mini-grade-select").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const val = sel.value === "" ? null : Number(sel.value);
+        callbacks.onGradeChange?.(
+          Number(sel.dataset.assignmentId),
+          Number(sel.dataset.studentId),
+          sel.dataset.part,
+          val
+        );
+      });
     });
   }
 };
