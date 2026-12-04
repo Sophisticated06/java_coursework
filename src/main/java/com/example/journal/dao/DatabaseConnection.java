@@ -1,28 +1,69 @@
 package com.example.journal.dao;
 
-import com.example.journal.config.ConfigLoader;
-
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Statement;
+
+import com.example.journal.config.ConfigLoader;
 
 public class DatabaseConnection {
-    
-    // Получаем параметры из нашего внешнего файла конфигурации
-    private static final String URL = ConfigLoader.getProperty("db.url");
-    private static final String USER = ConfigLoader.getProperty("db.user");
-    private static final String PASSWORD = ConfigLoader.getProperty("db.password");
 
-    // Возвращает новое соединение с базой данных по параметрам из config.properties
+    private static volatile boolean schemaInitialized = false;
+
+    private DatabaseConnection() {
+    }
+
     public static Connection getConnection() throws SQLException {
-        if (URL == null) {
-            throw new SQLException("URL базы данных не найден в конфигурационном файле!");
+        initializeSchema();
+        return openRawConnection();
+    }
+
+    private static Connection openRawConnection() throws SQLException {
+        String url = ConfigLoader.getProperty("db.url");
+        if (url == null || url.isBlank()) {
+            throw new SQLException("Не задан параметр db.url в config.properties");
         }
-        
-        if (USER != null && PASSWORD != null) {
-            return DriverManager.getConnection(URL, USER, PASSWORD);
-        } else {
-            return DriverManager.getConnection(URL);
+        return DriverManager.getConnection(url.trim());
+    }
+
+    public static void initializeSchema() throws SQLException {
+        if (schemaInitialized) {
+            return;
+        }
+
+        synchronized (DatabaseConnection.class) {
+            if (schemaInitialized) {
+                return;
+            }
+
+            String createStudentsTable = """
+                    CREATE TABLE IF NOT EXISTS students (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        full_name TEXT NOT NULL,
+                        group_name TEXT NOT NULL,
+                        card_id TEXT UNIQUE
+                    );
+                    """;
+
+            String createLabWorksTable = """
+                    CREATE TABLE IF NOT EXISTS lab_works (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT NOT NULL,
+                        grade INTEGER NOT NULL,
+                        is_attended INTEGER NOT NULL,
+                        student_id INTEGER NOT NULL,
+                        FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+                    );
+                    """;
+
+            try (Connection connection = openRawConnection();
+                 Statement statement = connection.createStatement()) {
+                statement.execute("PRAGMA foreign_keys = ON;");
+                statement.execute(createStudentsTable);
+                statement.execute(createLabWorksTable);
+                schemaInitialized = true;
+            }
         }
     }
 }

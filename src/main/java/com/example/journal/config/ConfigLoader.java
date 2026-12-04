@@ -9,7 +9,7 @@ public class ConfigLoader {
 
     // Статический блок инициализации: загружает файл один раз при старте класса
     static {
-        // Ищем файл config.properties в папке ресурсов (resources)
+        // Ищем файл config.properties
         try (InputStream input = ConfigLoader.class.getClassLoader().getResourceAsStream("config.properties")) {
             if (input == null) {
                 System.out.println("Внимание: Не удалось найти файл config.properties! Будут использованы настройки по умолчанию.");
@@ -21,16 +21,12 @@ public class ConfigLoader {
         }
     }
 
-    /**
-     * Универсальный метод для получения настройки по ее ключу
-     */
+    // Универсальный метод для получения настройки по ее ключу
     public static String getProperty(String key) {
         return properties.getProperty(key);
     }
 
-    /**
-     * Специальный метод для получения URL базы данных
-     */
+    // Специальный метод для получения URL базы данных
     public static String getDatabaseUrl() {
         // Если файл не нашелся, возвращаем стандартный путь к SQLite по умолчанию
         return properties.getProperty("db.url", "jdbc:sqlite:journal.db");
