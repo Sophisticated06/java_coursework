@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Электронный портал преподавателя</title>
+  <link rel="stylesheet" href="css/styles.css?v=7" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-wrap">
+      <span class="brand-dot"></span>
+      <span class="brand">Электронный журнал преподавателя</span>
+    </div>
+    <div class="topbar-right">
+      <span id="teacherBadge" class="teacher-pill hidden"></span>
+      <button id="logoutBtn" class="btn btn-ghost btn-sm hidden" type="button">Выйти</button>
+    </div>
+  </header>
+
+  <!-- Экран 1: Вход и регистрация -->
+  <main id="authView" class="auth-wrapper">
+    <section class="card auth-card">
+      <div class="auth-header">
+        <span class="eyebrow">Академический портал</span>
+        <h1>Добро пожаловать</h1>
+        <p class="subtitle">Войдите в кабинет преподавателя или зарегистрируйте аккаунт с привязкой почты.</p>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button id="tabLogin" class="tab active" type="button">Вход</button>
+        <button id="tabRegister" class="tab" type="button">Регистрация</button>
+      </div>
+
+      <form id="authForm" class="stack">
+        <label>
+          Логин
+          <input id="authLogin" type="text" required placeholder="например, prepod_ikpi" />
+        </label>
+        <label>
+          Пароль
+          <input id="authPassword" type="password" required placeholder="Введите пароль" />
+        </label>
+        <label id="emailField" class="hidden">
+          Электронная почта
+          <input id="authEmail" type="email" placeholder="teacher@university.ru" />
+        </label>
+        <button id="authSubmitBtn" class="btn btn-primary" type="submit">Войти в личный кабинет</button>
+      </form>
+      <div id="authMessage" class="msg"></div>
+    </section>
+  </main>
+
+  <!-- Экран 2: Личный кабинет и журнал -->
+  <main id="portalView" class="portal-layout hidden">
+    <aside class="sidebar">
+      <section class="card">
+        <div class="section-head">
+          <h2>Мои группы</h2>
+          <button id="openAddGroupBtn" class="btn btn-primary btn-sm" type="button">+ Группа</button>
+        </div>
+        <ul id="groupsList" class="group-list"></ul>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h3>Отметка по карте</h3>
+        </div>
+        <form id="scanCardForm" class="stack">
+          <label>
+            Занятие / пара
+            <select id="scanSessionSelect"></select>
+          </label>
+          <label>
+            Считыватель (ID карты)
+            <input id="scanCardInput" type="password" autocomplete="off" required placeholder="Приложите или введите ID" />
+          </label>
+          <button class="btn btn-primary btn-sm" type="submit">Отметить приход</button>
+        </form>
+        <div id="scanFeedback" class="scan-box hidden"></div>
+      </section>
+    </aside>
+
+    <section class="workspace">
+      <div id="noGroupSelected" class="card empty-state">
+        <h2>Группа не выбрана</h2>
+        <p>Создайте новую группу через <strong>«+ Группа»</strong> (укажите название и вставьте список студентов) или выберите группу слева.</p>
+      </div>
+
+      <div id="groupWorkspace" class="hidden stack">
+        <section class="card toolbar">
+          <div>
+            <h2 id="activeGroupTitle">Группа</h2>
+            <div id="activeGroupMeta" class="subtitle"></div>
+          </div>
+          <div class="toolbar-actions">
+            <button id="openAddStudentBtn" class="btn btn-secondary btn-sm" type="button">+ Участник</button>
+            <button id="openSessionBtn" class="btn btn-secondary btn-sm" type="button">+ Дата занятия</button>
+            <button id="openAddLabBtn" class="btn btn-secondary btn-sm" type="button">+ Лаба</button>
+            <button id="openAddPracticeBtn" class="btn btn-secondary btn-sm" type="button">+ Практика</button>
+            <span class="v-divider"></span>
+            <button id="openGroupStatsBtn" class="btn btn-accent btn-sm" type="button">Статистика группы</button>
+            <button id="exportCsvBtn" class="btn btn-secondary btn-sm" type="button">CSV</button>
+            <button id="exportXlsxBtn" class="btn btn-primary btn-sm" type="button">Excel (.xlsx)</button>
+          </div>
+        </section>
+
+        <section class="card table-card">
+          <div class="table-scroll">
+            <table id="journalMatrix" class="matrix-table"></table>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <!-- Модальное окно: Создание группы -->
+  <div id="groupModal" class="modal hidden">
+    <div class="modal-content card">
+      <div class="modal-head">
+        <h3>Новая учебная группа</h3>
+        <button class="close-modal" type="button" data-close="groupModal" aria-label="Закрыть">&times;</button>
+      </div>
+      <form id="createGroupForm" class="stack">
+        <label>
+          Название группы
+          <input id="newGroupName" type="text" required placeholder="например, ИКПИ-42" />
+        </label>
+        <label>
+          Список студентов (каждый с новой строки)
+          <textarea id="newGroupStudentsText" rows="6" placeholder="Иванов Иван Иванович&#10;Петрова Анна Сергеевна"></textarea>
+        </label>
+        <div class="preview-box">
+          <div class="preview-title">Предпросмотр списка (<span id="previewCount">0</span> чел.)</div>
+          <ul id="studentsPreviewList" class="preview-list"></ul>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close="groupModal">Отмена</button>
+          <button type="submit" class="btn btn-primary">Создать группу</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Модальное окно: Добавить участника вручную -->
+  <div id="studentModal" class="modal hidden">
+    <div class="modal-content card">
+      <div class="modal-head">
+        <h3>Добавить участника</h3>
+        <button class="close-modal" type="button" data-close="studentModal" aria-label="Закрыть">&times;</button>
+      </div>
+      <form id="addStudentForm" class="stack">
+        <label>
+          ФИО студента
+          <input id="manualStudentName" type="text" required placeholder="Фамилия Имя Отчество" />
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close="studentModal">Отмена</button>
+          <button type="submit" class="btn btn-primary">Добавить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Модальное окно: Фиксация даты занятия -->
+  <div id="sessionModal" class="modal hidden">
+    <div class="modal-content card">
+      <div class="modal-head">
+        <h3>Фиксация даты занятия</h3>
+        <button class="close-modal" type="button" data-close="sessionModal" aria-label="Закрыть">&times;</button>
+      </div>
+      <form id="createSessionForm" class="stack">
+        <label>
+          Дата
+          <input id="sessionDateInput" type="date" required />
+        </label>
+        <label>
+          Тип занятия
+          <select id="sessionTypeInput">
+            <option value="LAB">Лабораторная</option>
+            <option value="PRACTICE">Практика</option>
+          </select>
+        </label>
+        <label>
+          Разделение на теорию и практику
+          <select id="sessionSplitModeInput">
+            <option value="BOTH">Теория и практика вместе</option>
+            <option value="THEORY_ONLY">Только теория</option>
+            <option value="PRACTICE_ONLY">Только практика</option>
+          </select>
+        </label>
+        <label>
+          Название / тема / пара
+          <input id="sessionTitleInput" type="text" placeholder="например, 1 пара · Лаба №1" />
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close="sessionModal">Отмена</button>
+          <button type="submit" class="btn btn-primary">Сохранить дату</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Модальное окно: Лаба / Практика -->
+  <div id="assignmentModal" class="modal hidden">
+    <div class="modal-content card">
+      <div class="modal-head">
+        <h3 id="assignmentModalTitle">Добавить работу</h3>
+        <button class="close-modal" type="button" data-close="assignmentModal" aria-label="Закрыть">&times;</button>
+      </div>
+      <form id="createAssignmentForm" class="stack">
+        <input id="assignmentTypeInput" type="hidden" value="LAB" />
+        <label>
+          Номер работы
+          <input id="assignmentNumberInput" type="number" min="1" value="1" required />
+        </label>
+        <label>
+          Название работы
+          <input id="assignmentTitleInput" type="text" required placeholder="например, Маршрутизация OSPF" />
+        </label>
+        <label>
+          Файл работы (опционально)
+          <input id="assignmentFileInput" type="file" />
+        </label>
+        <label>
+          Теория и практика
+          <select id="checkModeSelect">
+            <option value="BOTH">Теория и практика вместе (2 галочки)</option>
+            <option value="THEORY_ONLY">Только теория (1 тёмно-зелёная галочка)</option>
+            <option value="PRACTICE_ONLY">Только практика (1 светло-зелёная галочка)</option>
+          </select>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close="assignmentModal">Отмена</button>
+          <button type="submit" class="btn btn-primary">Сохранить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Модальное окно: Карточка студента -->
+  <div id="studentCardModal" class="modal hidden">
+    <div class="modal-content card wide-modal">
+      <div class="modal-head">
+        <h3 id="studentCardTitle">Карточка студента</h3>
+        <button class="close-modal" type="button" data-close="studentCardModal" aria-label="Закрыть">&times;</button>
+      </div>
+      <div id="studentCardBody" class="stack"></div>
+    </div>
+  </div>
+
+  <!-- Модальное окно: Статистика группы -->
+  <div id="groupStatsModal" class="modal hidden">
+    <div class="modal-content card wide-modal">
+      <div class="modal-head">
+        <h3 id="groupStatsTitle">Статистика группы</h3>
+        <button class="close-modal" type="button" data-close="groupStatsModal" aria-label="Закрыть">&times;</button>
+      </div>
+      <div id="groupStatsBody" class="stack"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-close="groupStatsModal">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="js/state.js?v=7"></script>
+  <script src="js/api.js?v=7"></script>
+  <script src="js/render.js?v=7"></script>
+  <script src="js/main.js?v=7"></script>
+</body>
+</html>
